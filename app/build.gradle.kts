@@ -4,7 +4,7 @@ id("org.jetbrains.kotlin.android")
 }
 
 android {
-Namespace = "com.example.wordsearchsolver"
+namespace = "com.example.wordsearchsolver"
 compileSdk = 34
 
 defaultConfig {

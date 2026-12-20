@@ -7,7 +7,7 @@ import android.view.accessibility.AccessibilityEvent
 
 class SolverAccessibilityService : AccessibilityService() {
 
-Companion object {
+companion object {
 @Volatile
 var instance: SolverAccessibilityService? = null
 }

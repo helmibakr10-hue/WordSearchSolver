@@ -1,33 +1,29 @@
-Name: Build Android APK
+name: Build APK
 
-On:
-Workflow_dispatch:
-Push:
-Branches: [ "main", "master" ]
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
 
-Jobs:
-Build:
-Runs-on: ubuntu-latest
-Steps:
-Name: Checkout repository
-Uses: actions/checkout@v4
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
-Name: Set up JDK 17
-Uses: actions/setup-java@v4
-With:
-Distribution: "temurin"
-Java-version: "17"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
 
-Name: Setup Gradle
-Uses: gradle/actions/setup-gradle@v4
-With:
-Gradle-version: "8.7"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
 
-Name: Build Debug APK
-Run: gradle assembleDebug –stacktrace
+      - name: Build debug APK
+        run: gradle assembleDebug --stacktrace
 
-Name: Upload APK Artifact
-Uses: actions/upload-artifact@v4
-With:
-Name: word-search-solver-apk
-Path: app/build/outputs/apk/debug/app-debug.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WordSearchSolver-apk
+          path: app/build/outputs/apk/debug/*.apk

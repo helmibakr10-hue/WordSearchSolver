@@ -1,0 +1,4 @@
+<resources>
+<string name="app_name">Word Search Solver</string>
+<string name="accessibility_service_description">Allows automatic swipe gestures to solve Word Search puzzles on screen.</string>
+</resources>

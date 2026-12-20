@@ -23,126 +23,126 @@ import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
 
-private val fields = linkedMapOf<String, EditText>()
+    private val fields = linkedMapOf<String, EditText>()
 
-private val labels = mapOf(
-"rows" to "Grid rows",
-"cols" to "Grid columns",
-"grid_left" to "Grid area: left (% of screen)",
-"grid_top" to "Grid area: top (%)",
-"grid_width" to "Grid area: width (%)",
-"grid_height" to "Grid area: height (%)",
-"words_left" to "Word list: left (%)",
-"words_top" to "Word list: top (%)",
-"words_width" to "Word list: width (%)",
-"words_height" to "Word list: height (%)"
-)
+    private val labels = mapOf(
+        "rows" to "Grid rows",
+        "cols" to "Grid columns",
+        "grid_left" to "Grid area: left (% of screen)",
+        "grid_top" to "Grid area: top (%)",
+        "grid_width" to "Grid area: width (%)",
+        "grid_height" to "Grid area: height (%)",
+        "words_left" to "Word list: left (%)",
+        "words_top" to "Word list: top (%)",
+        "words_width" to "Word list: width (%)",
+        "words_height" to "Word list: height (%)"
+    )
 
-private val notificationPermissionLauncher =
-registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
-private val screenCaptureLauncher =
-registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-val intent = Intent(this, ScreenCaptureService::class.java).apply {
-putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, result.resultCode)
-putExtra(ScreenCaptureService.EXTRA_DATA, result.data)
-}
-ContextCompat.startForegroundService(this, intent)
-}
-}
+    private val screenCaptureLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+                val intent = Intent(this, ScreenCaptureService::class.java).apply {
+                    putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, result.resultCode)
+                    putExtra(ScreenCaptureService.EXTRA_DATA, result.data)
+                }
+                ContextCompat.startForegroundService(this, intent)
+            }
+        }
 
-override fun onCreate(savedInstanceState: Bundle?) {
-super.onCreate(savedInstanceState)
-setContentView(R.layout.activity_main)
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
 
-buildFields()
-requestNotificationPermissionIfNeeded()
+        buildFields()
+        requestNotificationPermissionIfNeeded()
 
-findViewById<Button>(R.id.btnEnableAccessibility).setOnClickListener {
-startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-}
+        findViewById<Button>(R.id.btnEnableAccessibility).setOnClickListener {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
 
-findViewById<Button>(R.id.btnStartCapture).setOnClickListener {
-saveConfig()
-val mpManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-screenCaptureLauncher.launch(mpManager.createScreenCaptureIntent())
-}
+        findViewById<Button>(R.id.btnStartCapture).setOnClickListener {
+            saveConfig()
+            val mpManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            screenCaptureLauncher.launch(mpManager.createScreenCaptureIntent())
+        }
 
-findViewById<Button>(R.id.btnShowBubble).setOnClickListener {
-saveConfig()
-ensureOverlayAndStartBubble()
-}
+        findViewById<Button>(R.id.btnShowBubble).setOnClickListener {
+            saveConfig()
+            ensureOverlayAndStartBubble()
+        }
 
-findViewById<Button>(R.id.btnSolveNow).setOnClickListener {
-saveConfig()
-val capture = ScreenCaptureService.instance
-if (capture == null || !capture.hasProjection()) {
-toast("Start Screen Capture first")
-return@setOnClickListener
-}
-Toast("Switch to the puzzle now, solving in 5 seconds")
-Handler(Looper.getMainLooper()).postDelayed({
-ScreenCaptureService.instance?.solve()
-}, 5000L)
-}
+        findViewById<Button>(R.id.btnSolveNow).setOnClickListener {
+            saveConfig()
+            val capture = ScreenCaptureService.instance
+            if (capture == null || !capture.hasProjection()) {
+                toast("Start Screen Capture first")
+                return@setOnClickListener
+            }
+            toast("Switch to the puzzle now, solving in 5 seconds")
+            Handler(Looper.getMainLooper()).postDelayed({
+                ScreenCaptureService.instance?.solve()
+            }, 5000L)
+        }
 
-findViewById<Button>(R.id.btnStop).setOnClickListener {
-stopService(Intent(this, FloatingBubbleService::class.java))
-stopService(Intent(this, ScreenCaptureService::class.java))
-}
-}
+        findViewById<Button>(R.id.btnStop).setOnClickListener {
+            stopService(Intent(this, FloatingBubbleService::class.java))
+            stopService(Intent(this, ScreenCaptureService::class.java))
+        }
+    }
 
-private fun buildFields() {
-val container = findViewById<LinearLayout>(R.id.fieldsContainer)
-for ((key, default) in Config.DEFAULTS) {
-val value = Config.get(this, key)
-val et = EditText(this).apply {
-Hint = labels[key] ?: key
-inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-setText(format(value))
-}
-val lp = LinearLayout.LayoutParams(
-LinearLayout.LayoutParams.MATCH_PARENT,
-LinearLayout.LayoutParams.WRAP_CONTENT
-).apply { topMargin = (6 * resources.displayMetrics.density).toInt() }
-Container.addView(et, lp)
-Fields[key] = et
-}
-}
+    private fun buildFields() {
+        val container = findViewById<LinearLayout>(R.id.fieldsContainer)
+        for ((key, _) in Config.DEFAULTS) {
+            val value = Config.get(this, key)
+            val et = EditText(this).apply {
+                hint = labels[key] ?: key
+                inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                setText(format(value))
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (6 * resources.displayMetrics.density).toInt() }
+            container.addView(et, lp)
+            fields[key] = et
+        }
+    }
 
-private fun format(v: Float): String =
-if (v % 1f == 0f) v.toInt().toString() else v.toString()
+    private fun format(v: Float): String =
+        if (v % 1f == 0f) v.toInt().toString() else v.toString()
 
-private fun saveConfig() {
-for ((key, et) in fields) {
-var v = et.text.toString().toFloatOrNull() ?: Config.DEFAULTS.getValue(key)
-if ((key == "rows" || key == "cols") && v < 2f) v = 2f
-if (key != "rows" && key != "cols") v = v.coerceIn(0f, 100f)
-Config.set(this, key, v)
-}
-}
+    private fun saveConfig() {
+        for ((key, et) in fields) {
+            var v = et.text.toString().toFloatOrNull() ?: Config.DEFAULTS.getValue(key)
+            if ((key == "rows" || key == "cols") && v < 2f) v = 2f
+            if (key != "rows" && key != "cols") v = v.coerceIn(0f, 100f)
+            Config.set(this, key, v)
+        }
+    }
 
-private fun requestNotificationPermissionIfNeeded() {
-if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-!= PackageManager.PERMISSION_GRANTED
-) {
-notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-}
-}
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
-private fun ensureOverlayAndStartBubble() {
-if (!Settings.canDrawOverlays(this)) {
-startActivity(
-Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
-)
-Toast("Allow 'Display over other apps', then press the button again")
-Return
-}
-// Plain service: the bubble is an overlay window, not a foreground service.
-startService(Intent(this, FloatingBubbleService::class.java))
-}
+    private fun ensureOverlayAndStartBubble() {
+        if (!Settings.canDrawOverlays(this)) {
+            startActivity(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+            )
+            toast("Allow 'Display over other apps', then press the button again")
+            return
+        }
+        // Plain service: the bubble is an overlay window, not a foreground service.
+        startService(Intent(this, FloatingBubbleService::class.java))
+    }
 
-private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
 }

@@ -22,8 +22,12 @@ jobs:
 
       - name: Build debug APK
         run: |
-          set   -o pipefail
-          gradle assembleDebug --console=plain 2>&1 | tee build.log | grep -E "^e: |What went wrong|error:|Could not|not found|FAILED" -A 4 | head -60
+          set +e
+          gradle assembleDebug --console=plain > build.log 2>&1
+          code=$?
+          grep -E "^e: |What went wrong" -A 3 build.log | head -30
+          exit $code
+
       - uses: actions/upload-artifact@v4
         with:
           name: WordSearchSolver-apk

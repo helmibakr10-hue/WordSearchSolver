@@ -1,4 +1,5 @@
-herepackage com.example.wordsearchsolver
+package
+com.example.wordsearchsolver
 
 data class GridCell(val row: Int, val col: Int)
 data class WordMatch(val start: GridCell, val end: GridCell)

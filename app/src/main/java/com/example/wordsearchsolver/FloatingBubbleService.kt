@@ -50,6 +50,10 @@ class FloatingBubbleService : Service() {
         bubbleView?.visibility = if (visible) View.VISIBLE else View.INVISIBLE
     }
 
+    fun setBubbleLabel(label: String) {
+        (bubbleView as? TextView)?.text = label
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun createBubble() {
         val wm = windowManager ?: return
@@ -78,7 +82,8 @@ class FloatingBubbleService : Service() {
 
         val params = WindowManager.LayoutParams(
             sizePx, sizePx, layoutFlag,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -134,7 +139,7 @@ class FloatingBubbleService : Service() {
             Toast.makeText(this, "Start Screen Capture from the app first", Toast.LENGTH_LONG).show()
             return
         }
-        capture.solve()
+        capture.onBubbleTap()
     }
 
     override fun onDestroy() {

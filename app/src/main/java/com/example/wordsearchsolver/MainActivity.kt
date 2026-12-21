@@ -27,6 +27,7 @@ class MainActivity : AppCompatActivity() {
 
     private val fields = linkedMapOf<String, EditText>()
     private lateinit var autoBox: CheckBox
+    private lateinit var playBox: CheckBox
 
     private val labels = mapOf(
         "rows" to "Grid rows",
@@ -105,6 +106,15 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(autoBox)
 
+        playBox = CheckBox(this).apply {
+            text = "Auto play levels (tap the bubble again to stop)"
+            isChecked = Config.get(this@MainActivity, "autoplay") >= 0.5f
+            setOnCheckedChangeListener { _, checked ->
+                Config.set(this@MainActivity, "autoplay", if (checked) 1f else 0f)
+            }
+        }
+        container.addView(playBox)
+
         val manual = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = if (autoBox.isChecked) View.GONE else View.VISIBLE
@@ -115,7 +125,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         for ((key, _) in Config.DEFAULTS) {
-            if (key == "auto") continue
+            if (key == "auto" || key == "autoplay") continue
             val value = Config.get(this, key)
             val et = EditText(this).apply {
                 hint = labels[key] ?: key

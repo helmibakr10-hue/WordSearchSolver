@@ -52,6 +52,12 @@ class ScreenCaptureService : Service() {
         private const val SWIPE_MAX_MS = 200L
         private const val SWIPE_GAP_MS = 40L
 
+        // Auto play
+        private const val TARGET_LEVEL = 2000
+        private const val NEXT_STEP_MS = 1200L
+        private const val MAX_MISSES = 45          // about a minute of unknown screens
+        private const val MAX_ATTEMPTS = 4         // same level tried this often = stuck
+
         @Volatile
         var instance: ScreenCaptureService? = null
     }
@@ -64,6 +70,12 @@ class ScreenCaptureService : Service() {
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val isSolving = AtomicBoolean(false)
+
+    private var autoRunning = false
+    private var misses = 0
+    private var lastKey = ""
+    private var attempts = 0
+    private val nextStep = Runnable { if (autoRunning) solve() }
 
     private var screenWidth = 1080
     private var screenHeight = 2400
@@ -170,6 +182,30 @@ class ScreenCaptureService : Service() {
 
     // ---------------------------------------------------------------- solving
 
+    /** Bubble tap: solve once, or start / stop auto play when it is enabled. */
+    fun onBubbleTap() {
+        if (autoRunning) {
+            stopAuto("Auto play stopped")
+            return
+        }
+        lastKey = ""
+        attempts = 0
+        misses = 0
+        if (Config.get(this, "autoplay") >= 0.5f) {
+            autoRunning = true
+            FloatingBubbleService.instance?.setBubbleLabel("STOP")
+        }
+        solve()
+    }
+
+    private fun stopAuto(message: String) {
+        autoRunning = false
+        mainHandler.removeCallbacks(nextStep)
+        FloatingBubbleService.instance?.setBubbleLabel("SOLVE")
+        updateNotification(message)
+        toast(message)
+    }
+
     fun solve() {
         val service = SolverAccessibilityService.instance
         if (service == null) {
@@ -200,7 +236,12 @@ class ScreenCaptureService : Service() {
         isSolving.set(false)
         FloatingBubbleService.instance?.setBubbleVisible(true)
         updateNotification(message)
-        toast(message)
+        if (autoRunning) {
+            mainHandler.removeCallbacks(nextStep)
+            mainHandler.postDelayed(nextStep, NEXT_STEP_MS)
+        } else {
+            toast(message)
+        }
     }
 
     private fun captureFrame(): Bitmap? {
@@ -255,7 +296,7 @@ class ScreenCaptureService : Service() {
     private class OcrElement(val text: String, val box: Rect)
 
     private fun processFrame(service: SolverAccessibilityService, frame: Bitmap) {
-        if (Config.get(this, "auto") < 0.5f) {
+        if (!autoRunning && Config.get(this, "auto") < 0.5f) {
             processFrameManual(service, frame)
             return
         }
@@ -276,6 +317,38 @@ class ScreenCaptureService : Service() {
             elements.add(OcrElement(el.text, box))
         }
 
+        var level: Int? = null
+        for (block in text.textBlocks) for (line in block.lines) {
+            val t = line.text.uppercase().trim()
+            Regex("^LEVEL\\s*(\\d+)$").find(t)?.let { level = it.groupValues[1].toIntOrNull() }
+            if (!autoRunning) continue
+            val box = line.boundingBox ?: continue
+            if (t.contains("PICTURE PUZZLE")) {
+                // Help popup: its close button sits at the upper right of this line.
+                val x = frame.width * 0.935f
+                val y = box.top - frame.width * 0.035f
+                frame.recycle()
+                tapThenContinue(service, x, y, "Closing popup")
+                return
+            }
+            if (t == "NEXT LEVEL" || t == "TAP TO CONTINUE") {
+                val x = box.exactCenterX()
+                val y = box.exactCenterY()
+                frame.recycle()
+                misses = 0
+                tapThenContinue(service, x, y, "Next level")
+                return
+            }
+        }
+        val levelNow = level
+        if (autoRunning && levelNow != null && levelNow >= TARGET_LEVEL) {
+            frame.recycle()
+            stopAuto("Reached level $levelNow")
+            isSolving.set(false)
+            FloatingBubbleService.instance?.setBubbleVisible(true)
+            return
+        }
+
         val singles = ArrayList<OcrChar>()
         for (e in elements) {
             if (e.text.length != 1) continue
@@ -291,7 +364,7 @@ class ScreenCaptureService : Service() {
         val layout = GridDetector.detect(singles)
         if (layout == null) {
             frame.recycle()
-            finish("Could not detect the grid")
+            noteMiss("Could not detect the grid")
             return
         }
         val rows = layout.rows
@@ -314,6 +387,9 @@ class ScreenCaptureService : Service() {
         }
 
         val words = pickWords(frame, elements, singles, layout)
+        // Text above the grid holds the level title (used by picture levels).
+        val title = elements.filter { it.box.exactCenterY() < layout.top }
+            .joinToString(" ") { it.text }
 
         val area = Rect(
             layout.left.toInt().coerceIn(0, frame.width - 3),
@@ -323,13 +399,53 @@ class ScreenCaptureService : Service() {
         )
         fillMissingCells(frame, area, grid, rows, cols) {
             frame.recycle()
-            if (words.isEmpty()) {
-                finish("No words detected")
+
+            val key = level?.let { "L$it" } ?: grid.joinToString("") { it.joinToString("") }
+            if (key == lastKey) attempts++ else {
+                lastKey = key
+                attempts = 1
+            }
+            if (autoRunning && attempts > MAX_ATTEMPTS) {
+                stopAuto("Stuck on this level, please check it")
+                isSolving.set(false)
+                FloatingBubbleService.instance?.setBubbleVisible(true)
                 return@fillMissingCells
             }
+
+            val matches = HashMap<String, WordMatch>(WordSearchSolver.findWords(grid, words))
+            var targets = words
+            // Picture level (no word list), or the level is still open: use the dictionary.
+            if (words.size < 3 || attempts >= 2) {
+                for (word in PictureWords.candidates(title, attempts >= 2)) {
+                    val hit = WordSearchSolver.findWord(grid, word, 0) ?: continue
+                    matches[word] = hit
+                    targets = targets + word
+                }
+            }
+            targets = targets.distinct().sortedByDescending { it.length }
+            if (targets.none { it in matches }) {
+                noteMiss("No words found")
+                return@fillMissingCells
+            }
+            misses = 0
             val centers = Array(rows) { r -> Array(cols) { c -> layout.center(r, c) } }
-            val matches = WordSearchSolver.findWords(grid, words)
-            executeSwipesSequentially(service, centers, words, matches, 0, 0)
+            executeSwipesSequentially(service, centers, targets, matches, 0, 0)
+        }
+    }
+
+    private fun tapThenContinue(service: SolverAccessibilityService, x: Float, y: Float, message: String) {
+        service.swipeBetween(x, y, x + 1f, y, durationMs = 60L) { finish(message) }
+    }
+
+    /** An unknown screen (animation, advert...). We never tap it, we just wait. */
+    private fun noteMiss(message: String) {
+        misses++
+        if (autoRunning && misses > MAX_MISSES) {
+            stopAuto("Auto play stopped: $message")
+            isSolving.set(false)
+            FloatingBubbleService.instance?.setBubbleVisible(true)
+        } else {
+            finish(message)
         }
     }
 
@@ -693,6 +809,8 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        autoRunning = false
+        mainHandler.removeCallbacks(nextStep)
         instance = null
         mediaProjection?.stop()
         cleanupProjection()

@@ -8,6 +8,7 @@ private const val PREFS = "solver_config"
 
 val DEFAULTS: Map<String, Float> = linkedMapOf(
 "auto" to 1f,
+"autoplay" to 0f,
 "rows" to 6f,
 "cols" to 6f,
 "grid_left" to 4f,

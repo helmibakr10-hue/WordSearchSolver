@@ -1,0 +1,33 @@
+name: Update from ZIP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack the ZIP into the repo
+        run: |
+          unzip -oq WordSearchSolver-v4.zip -d /tmp/new
+          rsync -a --exclude '.github' /tmp/new/*/ ./
+          rm -f WordSearchSolver-v4.zip
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add -A
+          git commit -m "Update to v4: auto-detect grid and words" || echo "nothing to commit"
+          git push
+
+      - name: Start the APK build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run build-apk.yml --ref main

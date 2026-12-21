@@ -13,7 +13,9 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
+import android.view.View
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.Toast
@@ -24,6 +26,7 @@ import androidx.core.content.ContextCompat
 class MainActivity : AppCompatActivity() {
 
     private val fields = linkedMapOf<String, EditText>()
+    private lateinit var autoBox: CheckBox
 
     private val labels = mapOf(
         "rows" to "Grid rows",
@@ -95,7 +98,24 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildFields() {
         val container = findViewById<LinearLayout>(R.id.fieldsContainer)
+
+        autoBox = CheckBox(this).apply {
+            text = "Auto-detect grid and words (recommended)"
+            isChecked = Config.get(this@MainActivity, "auto") >= 0.5f
+        }
+        container.addView(autoBox)
+
+        val manual = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (autoBox.isChecked) View.GONE else View.VISIBLE
+        }
+        container.addView(manual)
+        autoBox.setOnCheckedChangeListener { _, checked ->
+            manual.visibility = if (checked) View.GONE else View.VISIBLE
+        }
+
         for ((key, _) in Config.DEFAULTS) {
+            if (key == "auto") continue
             val value = Config.get(this, key)
             val et = EditText(this).apply {
                 hint = labels[key] ?: key
@@ -106,7 +126,7 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = (6 * resources.displayMetrics.density).toInt() }
-            container.addView(et, lp)
+            manual.addView(et, lp)
             fields[key] = et
         }
     }
@@ -115,6 +135,7 @@ class MainActivity : AppCompatActivity() {
         if (v % 1f == 0f) v.toInt().toString() else v.toString()
 
     private fun saveConfig() {
+        Config.set(this, "auto", if (autoBox.isChecked) 1f else 0f)
         for ((key, et) in fields) {
             var v = et.text.toString().toFloatOrNull() ?: Config.DEFAULTS.getValue(key)
             if ((key == "rows" || key == "cols") && v < 2f) v = 2f

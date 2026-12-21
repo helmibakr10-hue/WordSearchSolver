@@ -31,9 +31,11 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 
 class ScreenCaptureService : Service() {
 
@@ -43,6 +45,12 @@ class ScreenCaptureService : Service() {
 
         private const val CHANNEL_ID = "word_search_solver_channel"
         private const val NOTIF_ID = 1001
+
+        // Swipe timing (ms). Raise SWIPE_BASE_MS / SWIPE_GAP_MS if the game misses swipes.
+        private const val SWIPE_BASE_MS = 60L
+        private const val SWIPE_PER_CELL_MS = 20L
+        private const val SWIPE_MAX_MS = 200L
+        private const val SWIPE_GAP_MS = 40L
 
         @Volatile
         var instance: ScreenCaptureService? = null
@@ -156,6 +164,7 @@ class ScreenCaptureService : Service() {
             null,
             mainHandler
         )
+        warmUpRecognizer()
         toast("Screen capture ready")
     }
 
@@ -184,7 +193,7 @@ class ScreenCaptureService : Service() {
             } else {
                 processFrame(service, frame)
             }
-        }, 350L)
+        }, 120L)
     }
 
     private fun finish(message: String) {
@@ -209,9 +218,13 @@ class ScreenCaptureService : Service() {
                 Bitmap.Config.ARGB_8888
             )
             padded.copyPixelsFromBuffer(buffer)
-            val out = Bitmap.createBitmap(padded, 0, 0, image.width, image.height)
-            if (out !== padded) padded.recycle()
-            out
+            if (rowPadding == 0) {
+                padded
+            } else {
+                val out = Bitmap.createBitmap(padded, 0, 0, image.width, image.height)
+                padded.recycle()
+                out
+            }
         } catch (e: Exception) {
             null
         }
@@ -229,41 +242,222 @@ class ScreenCaptureService : Service() {
         return Rect(left, top, right, bottom)
     }
 
+    private class Prep(val bmp: Bitmap, val margin: Int)
+
+    /** Loads the OCR model once, so the first real solve is not slow. */
+    private fun warmUpRecognizer() {
+        val tiny = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        tiny.eraseColor(Color.WHITE)
+        recognizer.process(InputImage.fromBitmap(tiny, 0))
+            .addOnCompleteListener { tiny.recycle() }
+    }
+
+    private class OcrElement(val text: String, val box: Rect)
+
     private fun processFrame(service: SolverAccessibilityService, frame: Bitmap) {
+        if (Config.get(this, "auto") < 0.5f) {
+            processFrameManual(service, frame)
+            return
+        }
+        updateNotification("Reading puzzle...")
+        // One OCR call on the whole screen: grid, size and word list come from it.
+        recognizer.process(InputImage.fromBitmap(frame, 0))
+            .addOnSuccessListener { text -> solveAuto(service, frame, text) }
+            .addOnFailureListener {
+                frame.recycle()
+                finish("OCR failed")
+            }
+    }
+
+    private fun solveAuto(service: SolverAccessibilityService, frame: Bitmap, text: Text) {
+        val elements = ArrayList<OcrElement>()
+        for (block in text.textBlocks) for (line in block.lines) for (el in line.elements) {
+            val box = el.boundingBox ?: continue
+            elements.add(OcrElement(el.text, box))
+        }
+
+        val singles = ArrayList<OcrChar>()
+        for (e in elements) {
+            if (e.text.length != 1) continue
+            val ch = normalizeChar(e.text[0]) ?: continue
+            singles.add(
+                OcrChar(
+                    ch, e.box.exactCenterX(), e.box.exactCenterY(),
+                    e.box.width().toFloat(), e.box.height().toFloat()
+                )
+            )
+        }
+
+        val layout = GridDetector.detect(singles)
+        if (layout == null) {
+            frame.recycle()
+            finish("Could not detect the grid")
+            return
+        }
+        val rows = layout.rows
+        val cols = layout.cols
+
+        val grid = MutableList(rows) { MutableList(cols) { '?' } }
+        for (s in singles) {
+            val (r, c) = layout.place(s.cx, s.cy) ?: continue
+            if (grid[r][c] == '?') grid[r][c] = s.ch
+        }
+        // Letters the OCR glued together inside the grid: split them evenly.
+        for (e in elements) {
+            if (e.text.length < 2 || !layout.contains(e.box.exactCenterX(), e.box.exactCenterY())) continue
+            val step = e.box.width().toFloat() / e.text.length
+            for (i in e.text.indices) {
+                val ch = normalizeChar(e.text[i]) ?: continue
+                val (r, c) = layout.place(e.box.left + (i + 0.5f) * step, e.box.exactCenterY()) ?: continue
+                if (grid[r][c] == '?') grid[r][c] = ch
+            }
+        }
+
+        val words = pickWords(frame, elements, singles, layout)
+
+        val area = Rect(
+            layout.left.toInt().coerceIn(0, frame.width - 3),
+            layout.top.toInt().coerceIn(0, frame.height - 3),
+            layout.right.toInt().coerceIn(2, frame.width),
+            layout.bottom.toInt().coerceIn(2, frame.height)
+        )
+        fillMissingCells(frame, area, grid, rows, cols) {
+            frame.recycle()
+            if (words.isEmpty()) {
+                finish("No words detected")
+                return@fillMissingCells
+            }
+            val centers = Array(rows) { r -> Array(cols) { c -> layout.center(r, c) } }
+            val matches = WordSearchSolver.findWords(grid, words)
+            executeSwipesSequentially(service, centers, words, matches, 0, 0)
+        }
+    }
+
+    /**
+     * Word-list candidates: multi-letter words near the grid but outside it, written the
+     * same way as the grid letters (dark on light or light on dark).
+     */
+    private fun pickWords(
+        frame: Bitmap,
+        elements: List<OcrElement>,
+        singles: List<OcrChar>,
+        layout: GridLayout
+    ): List<String> {
+        var dark = 0
+        var light = 0
+        for (s in singles.filter { layout.place(it.cx, it.cy) != null }.take(8)) {
+            val box = Rect(
+                (s.cx - s.w / 2f).toInt(), (s.cy - s.h / 2f).toInt(),
+                (s.cx + s.w / 2f).toInt(), (s.cy + s.h / 2f).toInt()
+            )
+            when (inkIsDark(frame, box)) {
+                true -> dark++
+                false -> light++
+                null -> {}
+            }
+        }
+        val gridInk: Boolean? = if (dark + light == 0) null else dark >= light
+
+        val maxLen = maxOf(layout.rows, layout.cols)
+        val result = LinkedHashSet<String>()
+        for (e in elements) {
+            val letters = e.text.uppercase().filter { it in 'A'..'Z' }
+            if (letters.length < 2 || letters.length > maxLen) continue
+            if (letters.length < e.text.length - 1) continue
+            val cx = e.box.exactCenterX()
+            val cy = e.box.exactCenterY()
+            if (layout.contains(cx, cy, 0.5f)) continue
+            if (cx < layout.left - layout.pitchX || cx > layout.right + layout.pitchX) continue
+            val dist = if (cy < layout.top) layout.top - cy else cy - layout.bottom
+            if (dist > 3.2f * layout.pitchY) continue
+            if (gridInk != null) {
+                val ink = inkIsDark(frame, e.box)
+                if (ink != null && ink != gridInk) continue
+            }
+            result.add(letters)
+        }
+        return result.toList()
+    }
+
+    /** true = dark text on a light background, false = light on dark, null = unclear. */
+    private fun inkIsDark(frame: Bitmap, box: Rect): Boolean? {
+        fun luma(x: Int, y: Int): Int {
+            val p = frame.getPixel(x.coerceIn(0, frame.width - 1), y.coerceIn(0, frame.height - 1))
+            return (Color.red(p) * 299 + Color.green(p) * 587 + Color.blue(p) * 114) / 1000
+        }
+        val inside = ArrayList<Int>()
+        for (iy in 0 until 5) for (ix in 0 until 12) {
+            val x = (box.left + box.width() * (ix + 0.5f) / 12f).toInt()
+            val y = (box.top + box.height() * (iy + 0.5f) / 5f).toInt()
+            inside.add(luma(x, y))
+        }
+        inside.sort()
+        val lo = inside[inside.size / 10]
+        val hi = inside[inside.size * 9 / 10]
+
+        val pad = maxOf(4, box.height() / 4)
+        var sum = 0
+        var n = 0
+        for (ix in 0 until 8) {
+            val x = (box.left + box.width() * (ix + 0.5f) / 8f).toInt()
+            sum += luma(x, box.top - pad)
+            sum += luma(x, box.bottom + pad)
+            n += 2
+        }
+        val bg = sum / n
+
+        val dLo = abs(lo - bg)
+        val dHi = abs(hi - bg)
+        if (maxOf(dLo, dHi) < 40) return null
+        return dLo > dHi
+    }
+
+    private fun processFrameManual(service: SolverAccessibilityService, frame: Bitmap) {
         updateNotification("Reading puzzle...")
         val rows = Config.get(this, "rows").toInt().coerceAtLeast(2)
         val cols = Config.get(this, "cols").toInt().coerceAtLeast(2)
 
+        var words: List<String>? = null
+        var gridData: Pair<List<List<Char>>, Array<Array<Pair<Float, Float>>>>? = null
+
+        fun tryRun() {
+            val w = words ?: return
+            val g = gridData ?: return
+            if (w.isEmpty()) {
+                finish("No words detected, check the words area")
+                return
+            }
+            val matches = WordSearchSolver.findWords(g.first, w)
+            executeSwipesSequentially(service, g.second, w, matches, 0, 0)
+        }
+
+        // The word list and the grid are read at the same time.
         val wr = region("words", frame)
         val wordsBitmap = prepare(
             Bitmap.createBitmap(frame, wr.left, wr.top, wr.width(), wr.height()), 0
         )
-
         recognizer.process(InputImage.fromBitmap(wordsBitmap, 0))
             .addOnSuccessListener { visionText ->
-                val words = visionText.text
+                words = visionText.text
                     .split(Regex("[^A-Za-z]+"))
                     .map { it.uppercase() }
                     .filter { it.length >= 2 }
                     .distinct()
-
-                if (words.isEmpty()) {
-                    frame.recycle()
-                    finish("No words detected, check the words area")
-                    return@addOnSuccessListener
-                }
-
-                readGridCells(frame, region("grid", frame), rows, cols) { grid, centers ->
-                    executeSwipesSequentially(service, grid, centers, words, 0, 0)
-                }
             }
-            .addOnFailureListener {
-                frame.recycle()
-                finish("OCR failed on word list")
-            }
+            .addOnFailureListener { words = emptyList() }
+            .addOnCompleteListener { tryRun() }
+
+        readGrid(frame, region("grid", frame), rows, cols) { grid, centers ->
+            gridData = grid to centers
+            tryRun()
+        }
     }
 
-    private fun readGridCells(
+    /**
+     * Reads the whole grid with ONE OCR call and places every letter by its position.
+     * Only cells that call missed are re-read one by one.
+     */
+    private fun readGrid(
         frame: Bitmap,
         area: Rect,
         rows: Int,
@@ -272,7 +466,6 @@ class ScreenCaptureService : Service() {
     ) {
         val cellW = area.width().toFloat() / cols
         val cellH = area.height().toFloat() / rows
-
         val grid = MutableList(rows) { MutableList(cols) { '?' } }
         val centers = Array(rows) { r ->
             Array(cols) { c ->
@@ -280,51 +473,110 @@ class ScreenCaptureService : Service() {
             }
         }
 
-        val total = rows * cols
-        var processed = 0
+        val prep = prepareFull(
+            Bitmap.createBitmap(frame, area.left, area.top, area.width(), area.height()), 0
+        )
+        recognizer.process(InputImage.fromBitmap(prep.bmp, 0))
+            .addOnSuccessListener { text ->
+                fillFromText(text, grid, prep.margin, cellW, cellH, rows, cols)
+            }
+            .addOnCompleteListener {
+                fillMissingCells(frame, area, grid, rows, cols) {
+                    frame.recycle()
+                    onDone(grid, centers)
+                }
+            }
+    }
 
-        for (r in 0 until rows) {
-            for (c in 0 until cols) {
-                val padX = cellW * 0.12f
-                val padY = cellH * 0.12f
-                val x1 = (area.left + c * cellW + padX).toInt().coerceIn(0, frame.width - 2)
-                val y1 = (area.top + r * cellH + padY).toInt().coerceIn(0, frame.height - 2)
-                val w = (cellW - 2 * padX).toInt().coerceIn(2, frame.width - x1)
-                val h = (cellH - 2 * padY).toInt().coerceIn(2, frame.height - y1)
-
-                val cell = prepare(Bitmap.createBitmap(frame, x1, y1, w, h), 160)
-
-                recognizer.process(InputImage.fromBitmap(cell, 0))
-                    .addOnSuccessListener { res -> grid[r][c] = pickLetter(res.text) }
-                    .addOnCompleteListener {
-                        processed++
-                        if (processed == total) {
-                            frame.recycle()
-                            onDone(grid, centers)
-                        }
-                    }
+    private fun fillFromText(
+        text: Text,
+        grid: MutableList<MutableList<Char>>,
+        margin: Int,
+        cellW: Float,
+        cellH: Float,
+        rows: Int,
+        cols: Int
+    ) {
+        for (block in text.textBlocks) for (line in block.lines) for (el in line.elements) {
+            val box = el.boundingBox ?: continue
+            val chars = el.text
+            if (chars.isEmpty()) continue
+            // If OCR glued several letters together, split the box evenly between them.
+            val step = box.width().toFloat() / chars.length
+            for (i in chars.indices) {
+                val letter = normalizeChar(chars[i]) ?: continue
+                val cx = box.left + (i + 0.5f) * step - margin
+                val cy = box.centerY() - margin
+                if (cx < 0f || cy < 0f) continue
+                val c = (cx / cellW).toInt()
+                val r = (cy / cellH).toInt()
+                if (r !in 0 until rows || c !in 0 until cols) continue
+                if (grid[r][c] == '?') grid[r][c] = letter
             }
         }
     }
 
-    /** Maps common OCR confusions (0->O, 1->I ...) and returns '?' when nothing usable. */
-    private fun pickLetter(text: String): Char {
-        for (ch in text.uppercase()) {
-            when (ch) {
-                in 'A'..'Z' -> return ch
-                '0' -> return 'O'
-                '1', '|', '!' -> return 'I'
-                '5' -> return 'S'
-                '8' -> return 'B'
-                '2' -> return 'Z'
-                '6' -> return 'G'
-            }
+    private fun fillMissingCells(
+        frame: Bitmap,
+        area: Rect,
+        grid: MutableList<MutableList<Char>>,
+        rows: Int,
+        cols: Int,
+        onDone: () -> Unit
+    ) {
+        val missing = ArrayList<Pair<Int, Int>>()
+        for (r in 0 until rows) for (c in 0 until cols) if (grid[r][c] == '?') missing.add(r to c)
+        if (missing.isEmpty()) {
+            onDone()
+            return
         }
+
+        val cellW = area.width().toFloat() / cols
+        val cellH = area.height().toFloat() / rows
+        var processed = 0
+        for ((r, c) in missing) {
+            val padX = cellW * 0.12f
+            val padY = cellH * 0.12f
+            val x1 = (area.left + c * cellW + padX).toInt().coerceIn(0, frame.width - 2)
+            val y1 = (area.top + r * cellH + padY).toInt().coerceIn(0, frame.height - 2)
+            val w = (cellW - 2 * padX).toInt().coerceIn(2, frame.width - x1)
+            val h = (cellH - 2 * padY).toInt().coerceIn(2, frame.height - y1)
+
+            val cell = prepare(Bitmap.createBitmap(frame, x1, y1, w, h), 160)
+            recognizer.process(InputImage.fromBitmap(cell, 0))
+                .addOnSuccessListener { res -> grid[r][c] = pickLetter(res.text) }
+                .addOnCompleteListener {
+                    processed++
+                    if (processed == missing.size) onDone()
+                }
+        }
+    }
+
+    /** Maps common OCR confusions (0->O, 1->I ...) to a letter, or null. */
+    private fun normalizeChar(ch: Char): Char? {
+        val u = ch.uppercaseChar()
+        return when (u) {
+            in 'A'..'Z' -> u
+            '0' -> 'O'
+            '1', '|', '!' -> 'I'
+            '5' -> 'S'
+            '8' -> 'B'
+            '2' -> 'Z'
+            '6' -> 'G'
+            else -> null
+        }
+    }
+
+    /** First usable letter in [text], or '?' when nothing usable. */
+    private fun pickLetter(text: String): Char {
+        for (ch in text) normalizeChar(ch)?.let { return it }
         return '?'
     }
 
     /** Upscales small crops, inverts light-on-dark images and adds a white margin for OCR. */
-    private fun prepare(src: Bitmap, minHeight: Int): Bitmap {
+    private fun prepare(src: Bitmap, minHeight: Int): Bitmap = prepareFull(src, minHeight).bmp
+
+    private fun prepareFull(src: Bitmap, minHeight: Int): Prep {
         val scale = if (minHeight > 0) (minHeight.toFloat() / src.height).coerceIn(1f, 4f) else 1f
         val w = (src.width * scale).toInt().coerceAtLeast(1)
         val h = (src.height * scale).toInt().coerceAtLeast(1)
@@ -365,14 +617,14 @@ class ScreenCaptureService : Service() {
             )
         }
         canvas.drawBitmap(scaled, margin.toFloat(), margin.toFloat(), paint)
-        return out
+        return Prep(out, margin)
     }
 
     private fun executeSwipesSequentially(
         service: SolverAccessibilityService,
-        grid: List<List<Char>>,
         centers: Array<Array<Pair<Float, Float>>>,
         words: List<String>,
+        matches: Map<String, WordMatch>,
         index: Int,
         found: Int
     ) {
@@ -381,20 +633,24 @@ class ScreenCaptureService : Service() {
             return
         }
 
-        val word = words[index]
-        val match = WordSearchSolver.findWord(grid, word)
+        val match = matches[words[index]]
         if (match == null) {
-            executeSwipesSequentially(service, grid, centers, words, index + 1, found)
+            executeSwipesSequentially(service, centers, words, matches, index + 1, found)
             return
         }
 
         val (sx, sy) = centers[match.start.row][match.start.col]
         val (ex, ey) = centers[match.end.row][match.end.col]
-        updateNotification("Swiping: $word")
-        service.swipeBetween(sx, sy, ex, ey, durationMs = 250L) {
+        val span = maxOf(
+            abs(match.end.row - match.start.row),
+            abs(match.end.col - match.start.col)
+        )
+        // Short words get very short swipes; long ones a little more time.
+        val duration = (SWIPE_BASE_MS + SWIPE_PER_CELL_MS * span).coerceAtMost(SWIPE_MAX_MS)
+        service.swipeBetween(sx, sy, ex, ey, durationMs = duration) {
             mainHandler.postDelayed({
-                executeSwipesSequentially(service, grid, centers, words, index + 1, found + 1)
-            }, 160L)
+                executeSwipesSequentially(service, centers, words, matches, index + 1, found + 1)
+            }, SWIPE_GAP_MS)
         }
     }
 
